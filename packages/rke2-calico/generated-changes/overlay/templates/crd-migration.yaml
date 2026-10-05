@@ -1,0 +1,110 @@
+{{- $v3Crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "ippools.projectcalico.org" }}
+{{- $v1Crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "ippools.crd.projectcalico.org" }}
+{{- if and .Values.migrateToV3 (or (not $v3Crd) $v1Crd) }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "tigera-operator.fullname" . }}-v3-migrator
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "1"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "tigera-operator.fullname" . }}-v3-migrator
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "1"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "tigera-operator.fullname" . }}-v3-migrator
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "tigera-operator.fullname" . }}-v3-migration-script
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "1"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+data:
+  migrate.sh: |
+    #!/bin/sh
+    set -euo pipefail
+
+    echo "Waiting for tigera-operator rollout..."
+    kubectl rollout status deployment/tigera-operator -n {{ .Release.Namespace }} --timeout=10m
+    kubectl wait --for=condition=Available tigerastatus/calico --timeout=10m
+
+    CALICO_VERSION="{{ .Chart.AppVersion }}"
+    echo "Installing v3 CRDs and DatastoreMigration CRD for ${CALICO_VERSION}..."
+    kubectl apply --server-side -f "https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/v3_projectcalico_org.yaml"
+    kubectl apply --server-side -f "https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/migration.projectcalico.org_datastoremigrations.yaml"
+    kubectl wait --for=condition=Established crd/datastoremigrations.migration.projectcalico.org --timeout=2m
+
+    echo "Starting DatastoreMigration..."
+    cat <<EOF | kubectl apply -f -
+    apiVersion: migration.projectcalico.org/v1
+    kind: DatastoreMigration
+    metadata:
+      name: v1-to-v3
+    spec:
+      type: APIServerToCRDs
+    EOF
+
+    while true; do
+      PHASE=$(kubectl get datastoremigration v1-to-v3 -o jsonpath='{.status.phase}' 2>/dev/null || echo "Pending")
+      echo "Migration phase: ${PHASE}"
+      if [ "$PHASE" = "Complete" ]; then
+        break
+      elif [ "$PHASE" = "WaitingForConflictResolution" ]; then
+        echo "ERROR: Conflict detected. Inspect: kubectl get datastoremigration v1-to-v3 -o yaml"
+        exit 1
+      fi
+      sleep 5
+    done
+
+    echo "Deleting DatastoreMigration CR (triggers v1 CRD cleanup finalizer)..."
+    kubectl delete datastoremigration v1-to-v3 --wait=true --timeout=5m
+
+    echo "Deleting DatastoreMigration CRD..."
+    kubectl delete crd datastoremigrations.migration.projectcalico.org --ignore-not-found=true
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "tigera-operator.fullname" . }}-v3-migration
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      serviceAccountName: {{ include "tigera-operator.fullname" . }}-v3-migrator
+      restartPolicy: OnFailure
+      containers:
+        - name: migrator
+          image: {{ template "system_default_registry" . }}rancher/kubectl:v1.32.2
+          command: ["/bin/sh", "/scripts/migrate.sh"]
+          volumeMounts:
+            - name: script
+              mountPath: /scripts
+      volumes:
+        - name: script
+          configMap:
+            name: {{ include "tigera-operator.fullname" . }}-v3-migration-script
+            defaultMode: 0755
+{{- end }}
